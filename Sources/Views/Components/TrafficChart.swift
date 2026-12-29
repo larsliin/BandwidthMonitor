@@ -10,9 +10,14 @@ struct TrafficChart: View {
 
     @Environment(AppSettings.self) private var settings
     @State private var selectedDate: Date?
+    /// Becomes true once the pointer has rested on the chart for `tooltipDelay`.
+    @State private var showsTooltip = false
+
+    /// How long the pointer must hover before the tooltip appears.
+    private static let tooltipDelay: Duration = .milliseconds(400)
 
     var body: some View {
-        let yMax = Self.niceMaximum(for: samples.map { max($0.bytesInPerSecond, $0.bytesOutPerSecond) }.max() ?? 0)
+        let yMax = Self.niceMaximum(for: visibleSamples.map { max($0.bytesInPerSecond, $0.bytesOutPerSecond) }.max() ?? 0)
         let formatter = RateFormatter(unit: settings.speedUnit, precision: 0)
 
         Chart {
@@ -25,19 +30,29 @@ struct TrafficChart: View {
                 RuleMark(x: .value("Time", selected.date))
                     .foregroundStyle(Color.secondary.opacity(0.35))
                     .lineStyle(StrokeStyle(lineWidth: 1))
-                    .annotation(position: .top, spacing: 4, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) {
-                        ChartTooltip(
-                            title: selected.date.formatted(timeFormat),
-                            download: settings.rateFormatter.string(selected.bytesInPerSecond),
-                            upload: settings.rateFormatter.string(selected.bytesOutPerSecond)
-                        )
-                    }
                 PointMark(x: .value("Time", selected.date), y: .value("Rate", selected.bytesInPerSecond))
                     .foregroundStyle(TrafficDirection.download.color)
                     .symbolSize(40)
                 PointMark(x: .value("Time", selected.date), y: .value("Rate", selected.bytesOutPerSecond))
                     .foregroundStyle(TrafficDirection.upload.color)
                     .symbolSize(40)
+                if showsTooltip {
+                    // The tooltip is pinned to the higher of the two dots so it never covers the
+                    // other one, and is kept inside the plot area (which is clipped).
+                    PointMark(x: .value("Time", selected.date), y: .value("Rate", max(selected.bytesInPerSecond, selected.bytesOutPerSecond)))
+                        .opacity(0)
+                        .annotation(
+                            position: .automatic,
+                            spacing: 8,
+                            overflowResolution: .init(x: .fit(to: .plot), y: .fit(to: .plot))
+                        ) {
+                            ChartTooltip(
+                                title: selected.date.formatted(timeFormat),
+                                download: settings.rateFormatter.string(selected.bytesInPerSecond),
+                                upload: settings.rateFormatter.string(selected.bytesOutPerSecond)
+                            )
+                        }
+                }
             }
         }
         .chartXScale(domain: domain)
@@ -47,16 +62,23 @@ struct TrafficChart: View {
             if compact {
                 AxisMarks { _ in }
             } else {
-                // Grid lines sit at fixed fractions of the visible window, so they stay put
-                // on screen while the data scrolls underneath.
-                if settings.showsChartGrid {
-                    AxisMarks(values: staticGridDates) { _ in
+                // Grid lines and labels sit at fixed fractions of the visible window, so they
+                // stay put on screen while the data scrolls underneath. Labels show time
+                // relative to now ("−50s" … "Now") rather than clock time, which would change
+                // every sample.
+                AxisMarks(values: staticGridDates) { value in
+                    if settings.showsChartGrid {
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                     }
-                }
-                // Time labels follow round clock values and scroll with the data.
-                AxisMarks(values: .automatic(desiredCount: 6)) { _ in
-                    AxisValueLabel(format: timeFormat)
+                    if let date = value.as(Date.self) {
+                        // Pin the edge labels inside the plot so they aren't clipped or nudged.
+                        let anchor: UnitPoint = value.index == 0 ? .topLeading
+                            : value.index == value.count - 1 ? .topTrailing : .top
+                        AxisValueLabel(anchor: anchor, collisionResolution: .disabled) {
+                            relativeLabel(for: date)
+                                .monospacedDigit()
+                        }
+                    }
                 }
             }
         }
@@ -83,6 +105,14 @@ struct TrafficChart: View {
             }
         }
         .chartXSelection(value: compact ? .constant(nil) : $selectedDate)
+        // Keyed on the hovered position: every pointer move hides the tooltip and restarts the
+        // delay, so it only reappears once the pointer has come to rest (or never, if it left).
+        .task(id: selectedDate) {
+            showsTooltip = false
+            guard selectedDate != nil else { return }
+            try? await Task.sleep(for: Self.tooltipDelay)
+            if !Task.isCancelled { showsTooltip = true }
+        }
         .chartPlotStyle { plot in
             plot.clipped()
         }
@@ -146,6 +176,18 @@ struct TrafficChart: View {
         return (0...divisions).map { domain.lowerBound.addingTimeInterval(span * Double($0) / Double(divisions)) }
     }
 
+    /// Axis label for a grid date: "Now" at the right edge, otherwise the time before now
+    /// (e.g. "−50s", "−2m 30s", "−4h").
+    private func relativeLabel(for date: Date) -> Text {
+        let seconds = domain.upperBound.timeIntervalSince(date).rounded()
+        guard seconds > 0 else {
+            return Text("Now", comment: "Chart axis label for the current time")
+        }
+        let duration = Duration.seconds(seconds)
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow))
+        return Text("−\(duration)", comment: "Chart axis label: time before now, e.g. −50s")
+    }
+
     /// Time labels include seconds for windows up to 15 minutes.
     private var timeFormat: Date.FormatStyle {
         domain.upperBound.timeIntervalSince(domain.lowerBound) <= 900
@@ -153,16 +195,22 @@ struct TrafficChart: View {
             : .dateTime.hour().minute()
     }
 
+    /// Samples inside the visible domain (excludes any leading anchor that sits off-screen).
+    private var visibleSamples: [BandwidthSample] {
+        samples.filter { domain.contains($0.date) }
+    }
+
     /// The sample nearest to the hovered position.
     private var selectedSample: BandwidthSample? {
-        guard let selectedDate, !samples.isEmpty else { return nil }
-        return samples.min { abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate)) }
+        guard let selectedDate else { return nil }
+        return visibleSamples.min { abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate)) }
     }
 
     private var accessibilitySummary: Text {
         let formatter = settings.rateFormatter
-        let peakIn = samples.map(\.bytesInPerSecond).max() ?? 0
-        let peakOut = samples.map(\.bytesOutPerSecond).max() ?? 0
+        let visible = visibleSamples
+        let peakIn = visible.map(\.bytesInPerSecond).max() ?? 0
+        let peakOut = visible.map(\.bytesOutPerSecond).max() ?? 0
         return Text("Peak download \(formatter.string(peakIn)), peak upload \(formatter.string(peakOut))")
     }
 

@@ -20,11 +20,14 @@ extension Array where Element == BandwidthSample {
     /// Averages samples into fixed-width time buckets so charts never draw more points than needed.
     ///
     /// - Parameters:
-    ///   - range: The time window to keep; samples outside it are dropped.
-    ///   - maxPoints: Upper bound on the number of returned points.
+    ///   - range: The time window to keep. Samples outside it are dropped, except the last
+    ///     sample before the window, which is kept as a leading anchor so the line continues
+    ///     past the chart's left edge instead of dropping to zero there.
+    ///   - maxPoints: Upper bound on the number of returned points (excluding the anchor).
     nonisolated func downsampled(in range: ClosedRange<Date>, maxPoints: Int) -> [BandwidthSample] {
+        let leading = last { $0.date < range.lowerBound }.map { [$0] } ?? []
         let visible = filter { range.contains($0.date) }
-        guard visible.count > maxPoints, maxPoints > 0 else { return visible }
+        guard visible.count > maxPoints, maxPoints > 0 else { return leading + visible }
 
         let span = range.upperBound.timeIntervalSince(range.lowerBound)
         let bucketWidth = span / Double(maxPoints)
@@ -53,6 +56,6 @@ extension Array where Element == BandwidthSample {
             bucketEnd = sample.date
         }
         flush()
-        return result
+        return leading + result
     }
 }
